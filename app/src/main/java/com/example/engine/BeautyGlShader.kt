@@ -1,20 +1,22 @@
 package com.example.engine
 
 /**
- * Natural "Real Skin" 3-pass OpenGL ES 2.0 portrait retouching shader.
+ * Natural "Real Skin Pro" 3-pass OpenGL ES 2.0 portrait retouching shader matching
+ * [BeautyFilterEngine] so the live viewfinder stays truthful to the saved photo:
  *
- * Designed specifically to look like **authentic healthy human skin** rather than a
- * plastic/waxy camera filter by combining studio portrait retouching techniques:
- * 1. **Chroma-vs-Luma Frequency Separation**: Evens out blotchy color/redness stronger
- *    than luminance so 3D facial depth, cheekbones, & nose bridge stay completely natural.
- * 2. **Natural Micro-Pore Retention**: Preserves subtle clamped high-frequency skin grain
- *    (`src - blur`) inside smoothed areas so pores remain believable up close.
- * 3. **Red-Blemish Tamer**: Softly calms local reddish acne/irritation spikes vs neighbors.
- * 4. **Midtone Bell Radiance**: Brightens tired dull midtones while keeping deep shadows
- *    and specular highlights grounded (zero glowing haze or flat washout).
- * 5. **Subtle Organic Micro-Grain**: Prevents flat waxy banding on smoothed cheeks.
+ * 1. **Smart Edge-Aware Chroma Denoise**: Cleans night-time ISO color blotches on walls,
+ *    clothing, and shadow skin without softening real contours.
+ * 2. **Frequency Separation (Edge-Preserving)**: Evens blotchy color/redness stronger than
+ *    luminance while preserving 3D cheekbones, nose bridge, jawline, and shadows.
+ * 3. **Soft-Knee Micro-Pore Retention (Zero Fake Grain)**: Keeps authentic fine pore texture
+ *    up close while calmly suppressing harsh acne/speckle spikes.
+ * 4. **Edge-Gated Micro-Clarity**: Enhances crisp eyelashes, brows, and hair edges without
+ *    amplifying flat wall ISO noise.
+ * 5. **Soft-Knee T-Zone Highlight Roll-Off**: Controls forehead/nose glare naturally.
+ * 6. **Balanced Tone & Photographic S-Curve**: Avoids indoor yellow/peach casts while keeping
+ *    hair, brows, and eyes deep and rich.
  *
- * Runs at 30–60 fps on both 32-bit and 64-bit Android GPUs (only 1 OES + 1 RGBA fetch/px).
+ * Runs at 30-60 fps on both 32-bit and 64-bit Android GPUs (1 OES + 1 RGBA fetch/px).
  */
 object BeautyGlShader {
 
@@ -102,7 +104,7 @@ object BeautyGlShader {
 
         // Smooth saturation-aware YCbCr skin detector tuned for Indonesian skin tones
         float computeSkinMask(vec3 rgb, float y) {
-            if (y < 0.10 || y > 0.96) return 0.0;
+            if (y < 0.09 || y > 0.96) return 0.0;
             float maxC = max(rgb.r, max(rgb.g, rgb.b));
             float minC = min(rgb.r, min(rgb.g, rgb.b));
             float sat = maxC - minC;
@@ -112,17 +114,18 @@ object BeautyGlShader {
             float cb = 0.5 - 0.168736 * rgb.r - 0.331264 * rgb.g + 0.5 * rgb.b;
             float cr = 0.5 + 0.5 * rgb.r - 0.418688 * rgb.g - 0.081312 * rgb.b;
 
-            float wCb = smoothstep(0.28, 0.36, cb) * (1.0 - smoothstep(0.49, 0.545, cb));
-            float wCr = smoothstep(0.485, 0.54, cr) * (1.0 - smoothstep(0.68, 0.74, cr));
-            float wLuma = smoothstep(0.10, 0.24, y) * (1.0 - smoothstep(0.90, 0.98, y));
-            float wSat = smoothstep(0.055, 0.13, sat);
+            float wCb = smoothstep(0.29, 0.365, cb) * (1.0 - smoothstep(0.49, 0.54, cb));
+            float wCr = smoothstep(0.49, 0.545, cr) * (1.0 - smoothstep(0.67, 0.73, cr));
+            float wLuma = smoothstep(0.09, 0.22, y) * (1.0 - smoothstep(0.90, 0.98, y));
+            float wSat = smoothstep(0.055, 0.135, sat);
             return clamp(wCb * wCr * wLuma * wSat, 0.0, 1.0);
         }
 
-        // Ultra-subtle organic camera grain (breaks waxy banding on smoothed skin)
-        float organicGrain(vec2 uv) {
-            float n = fract(sin(dot(uv * 1234.56, vec2(12.9898, 78.233))) * 43758.5453);
-            return n - 0.5;
+        // Subtle photographic S-curve keeps hair/brows rich black & 3D contour crisp
+        vec3 applySoftSCurve(vec3 c, float strength) {
+            vec3 x = clamp(c, 0.0, 1.0);
+            vec3 s = x * x * (3.0 - 2.0 * x);
+            return x + (s - x) * (strength * 2.2);
         }
 
         void main() {
@@ -141,81 +144,92 @@ object BeautyGlShader {
                 vec3 blur = texture2D(uBlurTexture, vScreenCoord).rgb;
                 float blurLuma = dot(blur, W_LUMA);
                 vec3 diffVec = src - blur;
+                float detailY = srcLuma - blurLuma;
+                float absDetail = abs(detailY);
 
+                // 1) Smart edge-aware chroma denoise (cleans night ISO color speckles on walls & hair)
+                float chromaGuard = 1.0 - smoothstep(0.04, 0.14, absDetail);
+                vec3 srcChroma = src - vec3(srcLuma);
+                vec3 blurChroma = blur - vec3(blurLuma);
+                vec3 cleanChroma = mix(srcChroma, blurChroma, 0.45 * chromaGuard);
+                float bgLumaDenoise = (1.0 - skinMask) * (1.0 - smoothstep(0.014, 0.042, absDetail)) * 0.22;
+                float baseLuma = mix(srcLuma, blurLuma, bgLumaDenoise);
+                outColor = clamp(vec3(baseLuma) + cleanChroma, 0.0, 1.0);
+
+                // 2) Edge-preserving Frequency Separation inside facial skin
                 if (uSmooth > 0.01 && skinMask > 0.01) {
-                    // Gaussian bilateral range weight — keeps eyes, brows, hair, lips, glasses sharp
                     float colorDist = length(diffVec);
-                    float sigma = 0.068 + uSmooth * 0.082;
+                    float sigma = 0.055 + uSmooth * 0.068;
                     float rangeW = exp(-(colorDist * colorDist) / (2.0 * sigma * sigma));
-                    float contourGuard = smoothstep(0.14, 0.30, srcLuma);
-                    float baseW = skinMask * rangeW * (0.45 + 0.55 * contourGuard);
+                    float contourGuard = smoothstep(0.11, 0.28, srcLuma);
+                    float edgeReject = 1.0 - smoothstep(0.055, 0.14, absDetail);
+                    float baseW = skinMask * rangeW * edgeReject * (0.48 + 0.52 * contourGuard);
 
-                    // 1) Stronger CHROMA evening (removes blotches, redness, dull patches naturally)
-                    vec3 srcChroma = src - vec3(srcLuma);
-                    vec3 blurChroma = blur - vec3(blurLuma);
-                    float chromaMix = clamp(baseW * uSmooth * 0.80, 0.0, 0.82);
-                    vec3 evenChroma = mix(srcChroma, blurChroma, chromaMix);
+                    // Low-frequency chroma evening (calms blotches & redness naturally)
+                    float chromaMix = clamp(baseW * uSmooth * 0.72, 0.0, 0.75);
+                    vec3 evenChroma = mix(cleanChroma, blurChroma, chromaMix);
 
-                    // 2) Gentler LUMA smoothing + micro-pore preservation (prevents plastic/wax look!)
-                    float lumaMix = clamp(baseW * uSmooth * 0.52, 0.0, 0.58);
-                    float evenLuma = mix(srcLuma, blurLuma, lumaMix);
+                    // Gentler mid-tone luma evening (preserves 3D cheekbones & nose bridge)
+                    float lumaMix = clamp(baseW * uSmooth * 0.44, 0.0, 0.50);
+                    float evenY = mix(srcLuma, blurLuma, lumaMix);
 
-                    // Retain subtle natural skin pore texture (clamped so harsh acne spots stay calm)
-                    float poreKeep = 0.30 + (1.0 - uSmooth) * 0.25;
-                    float microPore = clamp(srcLuma - blurLuma, -0.022, 0.022) * poreKeep * baseW;
+                    // Soft-knee authentic micro-pore retention (ZERO fake grain!)
+                    float poreKeep = clamp(0.58 + (1.0 - uSmooth) * 0.28, 0.42, 0.88);
+                    float noiseFloor = smoothstep(0.002, 0.010, absDetail);
+                    float blemishDamp = 1.0 - smoothstep(0.030, 0.075, absDetail) * (0.65 * uSmooth);
+                    float keptPore = clamp(detailY * noiseFloor * blemishDamp * poreKeep, -0.040, 0.040);
+                    float finalY = mix(srcLuma, evenY + keptPore, baseW * (0.35 + 0.65 * uSmooth));
 
-                    vec3 realSkin = clamp(vec3(evenLuma + microPore) + evenChroma, 0.0, 1.0);
+                    vec3 realSkin = clamp(vec3(finalY) + evenChroma, 0.0, 1.0);
 
-                    // 3) Subtle local redness tamer (calms red spots gently vs surrounding skin)
-                    float srcRedness = src.r - src.g;
-                    float blurRedness = blur.r - blur.g;
-                    float excessRed = max(srcRedness - blurRedness - 0.012, 0.0);
+                    // Local redness tamer
+                    float excessRed = max((src.r - src.g) - (blur.r - blur.g) - 0.014, 0.0);
                     realSkin.r -= excessRed * 0.55 * baseW * uSmooth;
-
-                    // 4) Ultra-faint organic grain strictly inside smoothed skin to avoid waxy sheen
-                    realSkin += vec3(organicGrain(vScreenCoord) * 0.010 * baseW * uSmooth);
 
                     outColor = clamp(realSkin, 0.0, 1.0);
                 }
 
-                // Clamped gentle clarity on eyes, eyebrows, hair, glasses, & uniform (no lamp halos)
-                if (uClarity > 0.01 && skinMask < 0.65) {
-                    float nonSkinW = 1.0 - skinMask * 0.90;
-                    vec3 detail = clamp(diffVec, vec3(-0.048), vec3(0.048));
-                    float edgeFade = 1.0 - smoothstep(0.08, 0.22, abs(dot(diffVec, W_LUMA)));
-                    outColor += detail * (uClarity * 0.62 * nonSkinW * edgeFade);
+                // 3) Edge-gated micro-clarity (crisp eyes, brows, hair; NEVER amplifies flat wall noise!)
+                if (uClarity > 0.01 && skinMask < 0.40) {
+                    float nonSkinW = clamp(1.0 - skinMask * 2.5, 0.0, 1.0);
+                    float edgeGate = smoothstep(0.018, 0.048, absDetail) * (1.0 - smoothstep(0.10, 0.22, absDetail));
+                    vec3 detail = clamp(diffVec, vec3(-0.045), vec3(0.045));
+                    outColor += detail * (uClarity * 0.36 * nonSkinW * edgeGate);
                 }
             }
 
-            // Midtone-only bell curve radiance lift (brightens tired skin while preserving real shadows)
+            // Narrow midtone radiance lift (brightens tired skin without washing shadows/highlights)
             if (uBrighten > 0.01 && skinMask > 0.01) {
                 float yOut = clamp(dot(outColor, W_LUMA), 0.0, 1.0);
-                float midBell = 4.0 * yOut * (1.0 - yOut);
-                float lift = uBrighten * 0.145 * midBell * skinMask;
-                outColor += vec3(lift);
+                float midBell = pow(max(4.0 * yOut * (1.0 - yOut), 0.0), 1.35);
+                outColor += vec3(uBrighten * 0.082 * midBell * skinMask);
             }
 
-            // Very natural subtle healthy warmth on skin only (never orange/painted)
+            // Soft-knee T-zone highlight roll-off (controls forehead/nose oil glare naturally)
+            if (uDeShine > 0.01 && skinMask > 0.10) {
+                float yOut = dot(outColor, W_LUMA);
+                if (yOut > 0.66) {
+                    float excess = yOut - 0.66;
+                    float compressed = excess / (1.0 + excess * (2.6 * uDeShine));
+                    float targetY = 0.66 + compressed;
+                    float rollAmt = (yOut - targetY) * skinMask * (0.45 + 0.55 * uDeShine);
+                    outColor -= vec3(rollAmt);
+                }
+            }
+
+            // Subtle balanced healthy warmth on skin only (avoids indoor yellow/orange cast)
             if (uWarmth > 0.01 && skinMask > 0.01) {
-                outColor += vec3(0.032, 0.010, -0.011) * (uWarmth * skinMask);
+                outColor += vec3(0.020, 0.007, -0.008) * (uWarmth * skinMask);
             }
 
-            // Gentle T-zone glare / oil roll-off on shiny forehead & nose
-            if (uDeShine > 0.01 && skinMask > 0.15 && srcLuma > 0.68) {
-                float reduceAmt = (srcLuma - 0.68) * uDeShine * 0.30 * skinMask;
-                outColor -= vec3(reduceAmt);
-            }
-
-            // Subtle white balance shift
+            // Optional white-balance temperature slider
             if (abs(uTemperature) > 0.01) {
-                outColor += vec3(uTemperature * 0.055, uTemperature * 0.010, -uTemperature * 0.062);
+                outColor += vec3(uTemperature * 0.042, uTemperature * 0.006, -uTemperature * 0.048);
             }
 
-            // Tiny photographic contrast anchor keeps facial contours crisp and real
-            if (uBrighten > 0.10 || uSmooth > 0.30) {
-                float contrast = 1.0 + uBrighten * 0.04 + uSmooth * 0.03;
-                outColor = (outColor - 0.5) * contrast + 0.5;
-            }
+            // Photographic S-curve keeps hair/eyes/brows deep black & 3D contours crisp
+            float sCurveAmt = clamp(0.045 + uSmooth * 0.040 + uBrighten * 0.025, 0.0, 0.12);
+            outColor = applySoftSCurve(outColor, sCurveAmt);
 
             gl_FragColor = vec4(clamp(outColor, 0.0, 1.0), 1.0);
         }

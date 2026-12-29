@@ -77,7 +77,7 @@ class UserPreferencesRepository(private val context: Context) {
     }
 
     val settingsFlow: Flow<StoredAppSettings> = context.dataStore.data.map { prefs ->
-        val preset = BeautyPreset.fromId(prefs[Keys.BEAUTY_PRESET] ?: BeautyPreset.CLEAN.id)
+        val preset = BeautyPreset.fromId(prefs[Keys.BEAUTY_PRESET] ?: BeautyPreset.REAL_SKIN.id)
         StoredAppSettings(
             profile = EmployeeProfile(
                 name = prefs[Keys.EMPLOYEE_NAME] ?: "",

@@ -3,6 +3,6 @@
     <item
         android:width="66dp"
         android:height="66dp"
-        android:drawable="@drawable/kopnuspos_cam_icon_1798538803970"
+        android:drawable="@drawable/kopnus_cam_app_icon"
         android:gravity="center" />
 </layer-list>

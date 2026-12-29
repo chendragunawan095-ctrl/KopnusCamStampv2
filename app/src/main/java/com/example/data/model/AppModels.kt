@@ -17,14 +17,14 @@ enum class BeautyPreset(
     val temperature: Float,
 ) {
     OFF("off", "Asli", "Tanpa filter", 0f, 0f, 0f, 0f, 0f, 0f),
-    REAL_SKIN("real_skin", "Kulit Asli", "Pori natural & rapi", 0.48f, 0.24f, 0.14f, 0.36f, 0.32f, 0.03f),
-    NATURAL("natural", "Natural", "Halus tipis", 0.35f, 0.20f, 0.14f, 0.28f, 0.28f, 0.03f),
-    CLEAN("clean", "Bersih", "Rapi standar", 0.62f, 0.38f, 0.22f, 0.45f, 0.38f, 0.06f),
-    GLOWING("glowing", "Glowing", "Cerah sehat", 0.78f, 0.56f, 0.34f, 0.34f, 0.32f, 0.10f),
-    FRESH_MORNING("fresh_morning", "Segar Pagi", "Adem & cerah", 0.52f, 0.44f, 0.12f, 0.48f, 0.44f, -0.18f),
-    WARM_STUDIO("warm_studio", "Warm Studio", "Hangat elegan", 0.58f, 0.34f, 0.38f, 0.42f, 0.40f, 0.24f),
-    KOREA_SOFT("korea_soft", "Korea Soft", "Mulus pastel", 0.80f, 0.58f, 0.24f, 0.52f, 0.18f, -0.06f),
-    HD_CRISP("hd_crisp", "HD Tegas", "Tajam profesional", 0.38f, 0.24f, 0.12f, 0.60f, 0.76f, 0f);
+    REAL_SKIN("real_skin", "Kulit Asli", "Pori tajam & 3D alami", 0.50f, 0.18f, 0.06f, 0.48f, 0.44f, 0.0f),
+    NATURAL("natural", "Natural", "Halus tipis netral", 0.36f, 0.16f, 0.06f, 0.38f, 0.36f, 0.0f),
+    CLEAN("clean", "Bersih", "Rapi & jernih", 0.60f, 0.28f, 0.08f, 0.56f, 0.48f, 0.0f),
+    GLOWING("glowing", "Glowing", "Cerah sehat natural", 0.72f, 0.42f, 0.14f, 0.46f, 0.40f, 0.02f),
+    FRESH_MORNING("fresh_morning", "Segar Pagi", "Adem & jernih", 0.50f, 0.32f, 0.04f, 0.54f, 0.50f, -0.14f),
+    WARM_STUDIO("warm_studio", "Warm Studio", "Hangat elegan", 0.56f, 0.26f, 0.24f, 0.48f, 0.44f, 0.14f),
+    KOREA_SOFT("korea_soft", "Korea Soft", "Mulus cerah lembut", 0.76f, 0.46f, 0.10f, 0.58f, 0.28f, -0.06f),
+    HD_CRISP("hd_crisp", "HD Tegas", "Tajam profesional", 0.38f, 0.18f, 0.04f, 0.64f, 0.78f, 0f);
 
     companion object {
         fun fromId(id: String): BeautyPreset = entries.firstOrNull { it.id == id } ?: REAL_SKIN
