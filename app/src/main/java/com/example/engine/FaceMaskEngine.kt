@@ -12,6 +12,7 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.face.Face
 import com.google.mlkit.vision.face.FaceContour
 import com.google.mlkit.vision.face.FaceDetection
+import com.google.mlkit.vision.face.FaceDetector
 import com.google.mlkit.vision.face.FaceDetectorOptions
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
@@ -24,60 +25,59 @@ import kotlin.math.min
 /**
  * Compact bilinearly-sampled anatomical face masks produced by on-device ML Kit Face Detection.
  *
- * Strictly isolates real facial skin from background walls, hair, clothing, eyes, eyebrows,
- * nostrils, and lips so portrait retouching behaves like studio Photoshop Frequency Separation
- * rather than a blind YCbCr color filter.
+ * Includes a normalized bounding box (`minU..maxU`, `minV..maxV`) covering all detected faces
+ * so [BeautyFilterEngine] skips all mask/retouch work on background pixels.
  */
 class FaceRetouchMasks(
     val width: Int,
     val height: Int,
-    /** Effective skin-retouching zone: face oval minus protected eyes/brows/lips/nostrils. */
     val skinMask: FloatArray,
-    /** Raw face oval polygon (includes eyes/brows/lips) for global background exclusion. */
     val faceOvalMask: FloatArray,
-    /** Eyes + lashes + iris region for dedicated micro-clarity and subtle catchlight lift. */
     val eyeDetailMask: FloatArray,
-    /** Eyebrow polygons for crisp hair-strand sharpening. */
     val browDetailMask: FloatArray,
-    /** Crescent under-eye zones for gentle dark-circle evening. */
     val underEyeMask: FloatArray,
-    /** Upper + lower lip polygon for natural lip texture protection & subtle vibrance. */
     val lipMask: FloatArray,
-    /** Estimated average RGB (0..255) of midtone cheek skin for adaptive lamp-cast neutralization. */
+    /** Normalized union bounding box of all detected face ovals (with feather padding). */
+    val minU: Float,
+    val minV: Float,
+    val maxU: Float,
+    val maxV: Float,
     val hasSkinToneSample: Boolean,
     val avgSkinR: Float,
     val avgSkinG: Float,
     val avgSkinB: Float,
     val faceCount: Int,
-) {
-    /** Fast bilinear lookup for normalized coordinates u, v in [0, 1]. */
-    fun sample(arr: FloatArray, u: Float, v: Float): Float {
-        val fx = (u * (width - 1)).coerceIn(0f, (width - 1).toFloat())
-        val fy = (v * (height - 1)).coerceIn(0f, (height - 1).toFloat())
-        val x0 = fx.toInt()
-        val y0 = fy.toInt()
-        val x1 = min(x0 + 1, width - 1)
-        val y1 = min(y0 + 1, height - 1)
-        val dx = fx - x0
-        val dy = fy - y0
-        val row0 = y0 * width
-        val row1 = y1 * width
-        val top = arr[row0 + x0] * (1f - dx) + arr[row0 + x1] * dx
-        val bot = arr[row1 + x0] * (1f - dx) + arr[row1 + x1] * dx
-        return top * (1f - dy) + bot * dy
-    }
-}
+)
 
 object FaceMaskEngine {
 
-    private const val DETECT_MAX_EDGE = 640
-    private const val MASK_MAX_EDGE = 512
-    private const val DETECT_TIMEOUT_MS = 2500L
+    private const val DETECT_MAX_EDGE = 480
+    private const val MASK_MAX_EDGE = 256
+    private const val DETECT_TIMEOUT_MS = 1800L
+
+    // Cached reusable detector eliminates ~300-800ms native model cold-start on every shutter tap
+    @Volatile
+    private var cachedDetector: FaceDetector? = null
+    private val detectorLock = Any()
+
+    private fun getDetector(): FaceDetector {
+        cachedDetector?.let { return it }
+        return synchronized(detectorLock) {
+            cachedDetector ?: run {
+                val options = FaceDetectorOptions.Builder()
+                    .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
+                    .setContourMode(FaceDetectorOptions.CONTOUR_MODE_ALL)
+                    .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_NONE)
+                    .setMinFaceSize(0.12f)
+                    .build()
+                FaceDetection.getClient(options).also { cachedDetector = it }
+            }
+        }
+    }
 
     /**
-     * Runs bundled offline ML Kit Face Detection (contours + landmarks) on an upright bitmap
-     * and rasterizes feathered anatomical masks. Returns null when no faces are found or if
-     * detection fails/times out so callers can fall back cleanly.
+     * Runs bundled offline ML Kit Face Detection (contours only, fast mode) on an upright bitmap
+     * and rasterizes compact feathered anatomical masks.
      */
     suspend fun detectMasks(source: Bitmap): FaceRetouchMasks? {
         if (source.width < 64 || source.height < 64) return null
@@ -122,27 +122,15 @@ object FaceMaskEngine {
     }
 
     private suspend fun detectFacesAsync(bitmap: Bitmap): List<Face> {
-        val options = FaceDetectorOptions.Builder()
-            .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_ACCURATE)
-            .setContourMode(FaceDetectorOptions.CONTOUR_MODE_ALL)
-            .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
-            .setMinFaceSize(0.10f)
-            .build()
-
-        val detector = FaceDetection.getClient(options)
+        val detector = getDetector()
         val image = InputImage.fromBitmap(bitmap, 0)
 
         return suspendCancellableCoroutine { cont ->
-            cont.invokeOnCancellation {
-                runCatching { detector.close() }
-            }
             detector.process(image)
                 .addOnSuccessListener { faces ->
-                    runCatching { detector.close() }
                     if (cont.isActive) cont.resume(faces)
                 }
                 .addOnFailureListener {
-                    runCatching { detector.close() }
                     if (cont.isActive) cont.resume(emptyList())
                 }
         }
@@ -171,6 +159,10 @@ object FaceMaskEngine {
         val lipCanvas = Canvas(lipBmp)
 
         var validFaceCount = 0
+        var unionMinX = maskW.toFloat()
+        var unionMinY = maskH.toFloat()
+        var unionMaxX = 0f
+        var unionMaxY = 0f
 
         for (face in faces) {
             val box = RectF(
@@ -180,31 +172,30 @@ object FaceMaskEngine {
                 face.boundingBox.bottom * toMaskY,
             )
             val faceSize = max(box.width(), box.height())
-            if (faceSize < 16f) continue
+            if (faceSize < 12f) continue
             validFaceCount++
 
-            val faceFeather = (faceSize * 0.065f).coerceIn(2f, 18f)
-            val protectFeather = (faceSize * 0.025f).coerceIn(1.2f, 7f)
-            val detailFeather = (faceSize * 0.020f).coerceIn(1.0f, 6f)
-            val underEyeFeather = (faceSize * 0.045f).coerceIn(2f, 12f)
+            val faceFeather = (faceSize * 0.065f).coerceIn(1.5f, 10f)
+            val protectFeather = (faceSize * 0.025f).coerceIn(1.0f, 4.5f)
+            val detailFeather = (faceSize * 0.020f).coerceIn(0.8f, 3.5f)
+            val underEyeFeather = (faceSize * 0.045f).coerceIn(1.5f, 7f)
 
             val facePaint = blurredFillPaint(faceFeather)
             val protectPaint = blurredFillPaint(protectFeather)
             val detailPaint = blurredFillPaint(detailFeather)
             val underEyePaint = blurredFillPaint(underEyeFeather)
 
-            // 1) Face oval (strictly excludes background walls, hair, ears background, shirt)
+            // 1) Face oval (excludes background walls, hair, ears background, shirt)
             val facePts = face.getContour(FaceContour.FACE)?.points
             if (!facePts.isNullOrEmpty() && facePts.size >= 6) {
                 val path = buildClosedPath(facePts, toMaskX, toMaskY)
                 faceOvalCanvas.drawPath(path, facePaint)
 
-                // Soft slight upward expansion on forehead (ML Kit oval sometimes trims upper forehead slightly)
                 val topY = facePts.minOf { it.y * toMaskY }
                 val botY = facePts.maxOf { it.y * toMaskY }
-                val fhH = (botY - topY) * 0.08f
                 val leftX = facePts.minOf { it.x * toMaskX }
                 val rightX = facePts.maxOf { it.x * toMaskX }
+                val fhH = (botY - topY) * 0.08f
                 val foreheadRect = RectF(
                     leftX + (rightX - leftX) * 0.14f,
                     topY - fhH * 0.35f,
@@ -213,7 +204,7 @@ object FaceMaskEngine {
                 )
                 faceOvalCanvas.drawOval(foreheadRect, facePaint)
 
-                // Subtle neck transition directly beneath chin so jawline blend stays seamless
+                var neckBottomY = botY
                 val chinPt = facePts.maxByOrNull { it.y }
                 if (chinPt != null) {
                     val cx = chinPt.x * toMaskX
@@ -222,15 +213,38 @@ object FaceMaskEngine {
                     val neckH = (botY - topY) * 0.26f
                     val neckRect = RectF(cx - neckHalfW, cy - neckH * 0.15f, cx + neckHalfW, cy + neckH)
                     faceOvalCanvas.drawOval(neckRect, blurredFillPaint(faceFeather * 1.35f))
+                    neckBottomY = cy + neckH
                 }
+
+                val pad = faceFeather * 2.2f
+                unionMinX = min(unionMinX, leftX - pad)
+                unionMinY = min(unionMinY, topY - fhH - pad)
+                unionMaxX = max(unionMaxX, rightX + pad)
+                unionMaxY = max(unionMaxY, neckBottomY + pad)
             } else {
                 faceOvalCanvas.drawOval(box, facePaint)
+                val pad = faceFeather * 2.2f
+                unionMinX = min(unionMinX, box.left - pad)
+                unionMinY = min(unionMinY, box.top - pad)
+                unionMaxX = max(unionMaxX, box.right + pad)
+                unionMaxY = max(unionMaxY, box.bottom + pad)
             }
 
-            // 2) Eyes (protect from blur + dedicated eye clarity/catchlight mask)
-            drawEyeRegions(face, toMaskX, toMaskY, faceSize, protectCanvas, protectPaint, eyeCanvas, detailPaint, underEyeCanvas, underEyePaint)
+            // 2) Eyes (protect from blur + dedicated eye clarity/catchlight + under-eye lift)
+            drawEyeRegions(
+                face,
+                toMaskX,
+                toMaskY,
+                faceSize,
+                protectCanvas,
+                protectPaint,
+                eyeCanvas,
+                detailPaint,
+                underEyeCanvas,
+                underEyePaint,
+            )
 
-            // 3) Eyebrows (protect from blur + crisp hair-strand sharpening mask)
+            // 3) Eyebrows (protect from blur + crisp hair-strand sharpening)
             drawBrowRegion(
                 face.getContour(FaceContour.LEFT_EYEBROW_TOP)?.points,
                 face.getContour(FaceContour.LEFT_EYEBROW_BOTTOM)?.points,
@@ -276,7 +290,7 @@ object FaceMaskEngine {
                 lipCanvas.drawPath(lowerLip, detailPaint)
             }
 
-            // 5) Nostril / nose bottom edge protection (keeps nose base crisp, not melted)
+            // 5) Nostril / nose bottom edge protection
             val noseBottom = face.getContour(FaceContour.NOSE_BOTTOM)?.points
             if (!noseBottom.isNullOrEmpty() && noseBottom.size >= 3) {
                 val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -284,11 +298,10 @@ object FaceMaskEngine {
                     style = Paint.Style.STROKE
                     strokeCap = Paint.Cap.ROUND
                     strokeJoin = Paint.Join.ROUND
-                    strokeWidth = (faceSize * 0.042f).coerceIn(2f, 12f)
+                    strokeWidth = (faceSize * 0.042f).coerceIn(1.5f, 7f)
                     maskFilter = BlurMaskFilter(protectFeather, BlurMaskFilter.Blur.NORMAL)
                 }
-                val nosePath = buildOpenPath(noseBottom, toMaskX, toMaskY)
-                protectCanvas.drawPath(nosePath, strokePaint)
+                protectCanvas.drawPath(buildOpenPath(noseBottom, toMaskX, toMaskY), strokePaint)
             }
         }
 
@@ -309,53 +322,42 @@ object FaceMaskEngine {
 
         if (validFaceCount == 0) return null
 
-        // Effective skin mask = face oval minus protected facial features
         val skinMask = FloatArray(count) { i ->
             (faceOvalMask[i] * (1f - protectMask[i] * 0.96f)).coerceIn(0f, 1f)
         }
 
-        // Sample average midtone skin RGB from the original bitmap to detect yellow/orange lamp cast
+        // Sample average midtone skin RGB directly at mask resolution (fast ~64K px max)
+        val sampleBmp = if (source.width != maskW || source.height != maskH) {
+            Bitmap.createScaledBitmap(source, maskW, maskH, false)
+        } else {
+            source
+        }
+        val samplePx = IntArray(count)
+        sampleBmp.getPixels(samplePx, 0, maskW, 0, 0, maskW, maskH)
+        if (sampleBmp !== source) sampleBmp.recycle()
+
         var sumR = 0.0
         var sumG = 0.0
         var sumB = 0.0
         var samples = 0
-
-        val srcSampleW = min(source.width, maskW)
-        val srcSampleH = min(source.height, maskH)
-        val sampleBmp = if (source.width != srcSampleW || source.height != srcSampleH) {
-            Bitmap.createScaledBitmap(source, srcSampleW, srcSampleH, false)
-        } else {
-            source
-        }
-        val samplePx = IntArray(srcSampleW * srcSampleH)
-        sampleBmp.getPixels(samplePx, 0, srcSampleW, 0, 0, srcSampleW, srcSampleH)
-        if (sampleBmp !== source) sampleBmp.recycle()
-
-        for (y in 0 until srcSampleH step 2) {
-            val my = ((y.toFloat() / max(1, srcSampleH - 1)) * (maskH - 1)).toInt().coerceIn(0, maskH - 1)
-            for (x in 0 until srcSampleW step 2) {
-                val mx = ((x.toFloat() / max(1, srcSampleW - 1)) * (maskW - 1)).toInt().coerceIn(0, maskW - 1)
-                val sw = skinMask[my * maskW + mx]
-                if (sw < 0.72f) continue
-                val px = samplePx[y * srcSampleW + x]
-                val r = (px ushr 16) and 0xFF
-                val g = (px ushr 8) and 0xFF
-                val b = px and 0xFF
-                val luma = 0.299f * r + 0.587f * g + 0.114f * b
-                // Exclude specular glare & deep shadows so sample reflects true skin tone
-                if (luma in 75f..215f && r > g && r > b) {
-                    sumR += r
-                    sumG += g
-                    sumB += b
-                    samples++
-                }
+        for (i in 0 until count step 2) {
+            if (skinMask[i] < 0.72f) continue
+            val px = samplePx[i]
+            val r = (px ushr 16) and 0xFF
+            val g = (px ushr 8) and 0xFF
+            val b = px and 0xFF
+            val luma = 0.299f * r + 0.587f * g + 0.114f * b
+            if (luma in 75f..215f && r > g && r > b) {
+                sumR += r
+                sumG += g
+                sumB += b
+                samples++
             }
         }
 
-        val hasSample = samples >= 40
-        val avgR = if (hasSample) (sumR / samples).toFloat() else 0f
-        val avgG = if (hasSample) (sumG / samples).toFloat() else 0f
-        val avgB = if (hasSample) (sumB / samples).toFloat() else 0f
+        val hasSample = samples >= 24
+        val invW = 1f / max(1, maskW)
+        val invH = 1f / max(1, maskH)
 
         return FaceRetouchMasks(
             width = maskW,
@@ -366,10 +368,14 @@ object FaceMaskEngine {
             browDetailMask = browDetailMask,
             underEyeMask = underEyeMask,
             lipMask = lipMask,
+            minU = (unionMinX * invW).coerceIn(0f, 1f),
+            minV = (unionMinY * invH).coerceIn(0f, 1f),
+            maxU = (unionMaxX * invW).coerceIn(0f, 1f),
+            maxV = (unionMaxY * invH).coerceIn(0f, 1f),
             hasSkinToneSample = hasSample,
-            avgSkinR = avgR,
-            avgSkinG = avgG,
-            avgSkinB = avgB,
+            avgSkinR = if (hasSample) (sumR / samples).toFloat() else 0f,
+            avgSkinG = if (hasSample) (sumG / samples).toFloat() else 0f,
+            avgSkinB = if (hasSample) (sumB / samples).toFloat() else 0f,
             faceCount = validFaceCount,
         )
     }
@@ -386,8 +392,7 @@ object FaceMaskEngine {
         underEyeCanvas: Canvas,
         underEyePaint: Paint,
     ) {
-        val eyeTypes = listOf(FaceContour.LEFT_EYE, FaceContour.RIGHT_EYE)
-        for (type in eyeTypes) {
+        for (type in listOf(FaceContour.LEFT_EYE, FaceContour.RIGHT_EYE)) {
             val pts = face.getContour(type)?.points
             if (pts.isNullOrEmpty() || pts.size < 4) continue
 
@@ -400,32 +405,18 @@ object FaceMaskEngine {
             val cx = (minX + maxX) * 0.5f
             val cy = (minY + maxY) * 0.5f
 
-            // Slightly expanded eye oval protects lashes & crease from blur
-            val protectRect = RectF(
-                cx - eyeW * 0.68f,
-                cy - eyeH * 0.85f,
-                cx + eyeW * 0.68f,
-                cy + eyeH * 0.72f,
+            protectCanvas.drawOval(
+                RectF(cx - eyeW * 0.68f, cy - eyeH * 0.85f, cx + eyeW * 0.68f, cy + eyeH * 0.72f),
+                protectPaint,
             )
-            protectCanvas.drawOval(protectRect, protectPaint)
-
-            // Crisp detail zone around iris, eyelids & lashes
-            val eyeDetailRect = RectF(
-                cx - eyeW * 0.74f,
-                cy - eyeH * 0.90f,
-                cx + eyeW * 0.74f,
-                cy + eyeH * 0.78f,
+            eyeCanvas.drawOval(
+                RectF(cx - eyeW * 0.74f, cy - eyeH * 0.90f, cx + eyeW * 0.74f, cy + eyeH * 0.78f),
+                detailPaint,
             )
-            eyeCanvas.drawOval(eyeDetailRect, detailPaint)
-
-            // Gentle crescent under-eye zone below lower lid (for subtle dark-circle lift)
-            val underRect = RectF(
-                cx - eyeW * 0.66f,
-                cy + eyeH * 0.48f,
-                cx + eyeW * 0.66f,
-                cy + eyeH * 1.85f,
+            underEyeCanvas.drawOval(
+                RectF(cx - eyeW * 0.66f, cy + eyeH * 0.48f, cx + eyeW * 0.66f, cy + eyeH * 1.85f),
+                underEyePaint,
             )
-            underEyeCanvas.drawOval(underRect, underEyePaint)
         }
     }
 
@@ -450,14 +441,13 @@ object FaceMaskEngine {
             protectCanvas.drawPath(path, protectPaint)
             browCanvas.drawPath(path, detailPaint)
 
-            // Slight stroke halo around brow contour so hairs never get softened at the edges
             val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.WHITE
                 style = Paint.Style.STROKE
                 strokeCap = Paint.Cap.ROUND
                 strokeJoin = Paint.Join.ROUND
-                strokeWidth = (faceSize * 0.025f).coerceIn(1.5f, 7f)
-                maskFilter = BlurMaskFilter((faceSize * 0.015f).coerceIn(1f, 4f), BlurMaskFilter.Blur.NORMAL)
+                strokeWidth = (faceSize * 0.025f).coerceIn(1.2f, 4.5f)
+                maskFilter = BlurMaskFilter((faceSize * 0.015f).coerceIn(0.8f, 3f), BlurMaskFilter.Blur.NORMAL)
             }
             protectCanvas.drawPath(path, strokePaint)
             browCanvas.drawPath(path, strokePaint)

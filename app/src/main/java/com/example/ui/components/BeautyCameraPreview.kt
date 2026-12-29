@@ -500,8 +500,8 @@ private class BeautyGlTextureController(
             GLES20.glUniform1i(dsOesTexLoc, 0)
             drawQuad(dsPosLoc, dsTexLoc)
 
-            // Blur radius scales softly with smooth slider (still only 5 taps per axis!)
-            val stepScale = 1.0f + beauty.smoothLevel.coerceIn(0f, 1f) * 1.15f
+            // Blur radius scales smoothly with smooth slider (still only 5 taps per axis!)
+            val stepScale = 1.15f + beauty.smoothLevel.coerceIn(0f, 1f) * 1.55f
 
             // Pass 1: Horizontal 5-tap bilinear Gaussian blur (FBO 0 -> FBO 1)
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboIds[1])
@@ -656,6 +656,7 @@ private class BeautyGlTextureController(
         GLES20.glDeleteShader(vs)
         GLES20.glDeleteShader(fs)
         if (linkStatus[0] == 0) {
+            android.util.Log.e("BeautyGL", "Program link failed: ${GLES20.glGetProgramInfoLog(prog)}")
             GLES20.glDeleteProgram(prog)
             return 0
         }
@@ -669,6 +670,7 @@ private class BeautyGlTextureController(
         val status = IntArray(1)
         GLES20.glGetShaderiv(shader, GLES20.GL_COMPILE_STATUS, status, 0)
         if (status[0] == 0) {
+            android.util.Log.e("BeautyGL", "Shader compile failed ($type): ${GLES20.glGetShaderInfoLog(shader)}")
             GLES20.glDeleteShader(shader)
             return 0
         }
@@ -686,8 +688,8 @@ private class BeautyGlTextureController(
     }
 
     companion object {
-        // Quarter-area blur resolution keeps GPU time <0.5 ms even on older 32-bit GPUs
-        private const val BLUR_SHORT_EDGE_PX = 200
+        // Compact blur resolution keeps GPU time fast while smoothing skin cleanly
+        private const val BLUR_SHORT_EDGE_PX = 240
 
         private val QUAD_VERTICES = floatArrayOf(
             -1f, -1f,
