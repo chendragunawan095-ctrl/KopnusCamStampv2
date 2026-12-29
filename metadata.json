@@ -1,0 +1,6 @@
+{
+  "name": "Kopnuspos Cam",
+  "description": "Kamera stamp waktu Kopnuspos dengan GPS lengkap, tanggal/waktu otomatis, nama pegawai, dan efek wajah bersih.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
